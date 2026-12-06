@@ -1,0 +1,8 @@
+/target
+
+# Local data & IDE
+wallets.json
+chain_*.json
+mempool*.json
+channel_*.json
+.idea/
