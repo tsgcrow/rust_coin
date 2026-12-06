@@ -218,12 +218,12 @@ pub fn create_signed_tx(
     let mut inputs = Vec::new();
 
     for ((txid, vout), out) in &utxos {
-        if out.address == from_wallet.address {
+        if out.multisig_pubkeys.is_empty() && out.address == from_wallet.address {
             inputs.push(TxInput {
                 prev_txid: txid.clone(),
                 vout: *vout,
-                signature: None,
-                pubkey: None,
+                signatures: vec![],
+                pubkeys: vec![],
             });
             gathered += out.value;
             if gathered >= needed {
@@ -240,12 +240,14 @@ pub fn create_signed_tx(
         value: amount,
         address: to_address.to_string(),
         message,
+        multisig_pubkeys: vec![],
     }];
     if gathered > needed {
         outputs.push(TxOutput {
             value: gathered - needed,
             address: from_wallet.address.clone(),
             message: None,
+            multisig_pubkeys: vec![],
         });
     }
 

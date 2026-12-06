@@ -7,15 +7,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct TxInput {
     pub prev_txid: String,
     pub vout: usize,
-    pub signature: Option<String>,
-    pub pubkey: Option<String>,
+    #[serde(default)]
+    pub signatures: Vec<String>,
+    #[serde(default)]
+    pub pubkeys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TxOutput {
     pub value: u64,
     pub address: String,
-    pub message: Option<String>, // OP_RETURN相当の埋め込みメッセージ
+    pub message: Option<String>,
+    #[serde(default)]
+    pub multisig_pubkeys: Vec<String>, // 空なら通常アドレス、複数なら全員の署名が必要
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +45,7 @@ impl Transaction {
                 value: reward,
                 address: miner_address.to_string(),
                 message,
+                multisig_pubkeys: vec![],
             }],
             timestamp,
         };
@@ -65,7 +70,6 @@ impl Transaction {
     }
 
     pub fn calculate_txid(&self) -> String {
-        // 署名自体を除いた取引骨子から txid を一意に算出
         let mut raw = Vec::new();
         raw.push(if self.is_coinbase { 1 } else { 0 });
         raw.extend_from_slice(&self.timestamp.to_le_bytes());
@@ -79,27 +83,46 @@ impl Transaction {
             if let Some(msg) = &out.message {
                 raw.extend_from_slice(msg.as_bytes());
             }
+            for pk in &out.multisig_pubkeys {
+                raw.extend_from_slice(pk.as_bytes());
+            }
         }
         hex::encode(double_sha256(&raw))
     }
 
+    /// 通常の1人署名
     pub fn sign(&mut self, wallet: &WalletData) -> Result<(), String> {
         if self.is_coinbase {
-            return Err("Coinbase取引には署名できません".to_string());
+            return Err("can't sign coinbase trade".to_string());
         }
-        let msg = self.txid.as_bytes();
-        let sig = wallet.sign(msg)?;
+        let sig = wallet.sign(self.txid.as_bytes())?;
         for inp in &mut self.inputs {
-            inp.signature = Some(sig.clone());
-            inp.pubkey = Some(wallet.public_key_hex.clone());
+            inp.signatures = vec![sig.clone()];
+            inp.pubkeys = vec![wallet.public_key_hex.clone()];
         }
         Ok(())
     }
-
-    /// 検証：txid一致・参照UTXOの存在・署名一致・金額収支を確認し、手数料を返す
+    
+    pub fn sign_multisig(&mut self, wallets: &[&WalletData]) -> Result<(), String> {
+        if self.is_coinbase {
+            return Err("can't sign coinbase trade".to_string());
+        }
+        let mut sigs = Vec::new();
+        let mut pks = Vec::new();
+        for w in wallets {
+            sigs.push(w.sign(self.txid.as_bytes())?);
+            pks.push(w.public_key_hex.clone());
+        }
+        for inp in &mut self.inputs {
+            inp.signatures = sigs.clone();
+            inp.pubkeys = pks.clone();
+        }
+        Ok(())
+    }
+    
     pub fn verify_and_fee(&self, utxos: &HashMap<(String, usize), TxOutput>) -> Result<u64, String> {
         if self.calculate_txid() != self.txid {
-            return Err(format!("txidが改ざんされています: {}", self.txid));
+            return Err(format!("tempered txid: {}", self.txid));
         }
         if self.is_coinbase {
             return Ok(0);
@@ -111,15 +134,30 @@ impl Transaction {
                 .get(&(inp.prev_txid.clone(), inp.vout))
                 .ok_or_else(|| format!("無効または使用済みのUTXO参照: {}:{}", inp.prev_txid, inp.vout))?;
 
-            let pubkey_hex = inp.pubkey.as_deref().ok_or("公開鍵がありません")?;
-            let sig_hex = inp.signature.as_deref().ok_or("署名がありません")?;
-
-            let pubkey_bytes = hex::decode(pubkey_hex).map_err(|_| "公開鍵Hexが不正です")?;
-            if public_key_to_address(&pubkey_bytes) != utxo.address {
-                return Err("公開鍵とUTXO所有者のアドレスが一致しません".to_string());
+            if utxo.multisig_pubkeys.is_empty() {
+                // 通常アドレスの検証（1人）
+                if inp.pubkeys.len() != 1 || inp.signatures.len() != 1 {
+                    return Err("通常の取引には公開鍵と署名が1つずつ必要です".to_string());
+                }
+                let pubkey_bytes = hex::decode(&inp.pubkeys[0]).map_err(|_| "公開鍵Hex不正")?;
+                if public_key_to_address(&pubkey_bytes) != utxo.address {
+                    return Err("公開鍵とUTXO所有者のアドレスが一致しません".to_string());
+                }
+                verify_signature(&inp.pubkeys[0], &inp.signatures[0], self.txid.as_bytes())?;
+            } else {
+                // マルチシグの検証（指定された全員の署名が必要）
+                if inp.pubkeys.len() != utxo.multisig_pubkeys.len()
+                    || inp.signatures.len() != utxo.multisig_pubkeys.len()
+                {
+                    return Err("マルチシグの署名数が不足しています".to_string());
+                }
+                for (idx, required_pk) in utxo.multisig_pubkeys.iter().enumerate() {
+                    if &inp.pubkeys[idx] != required_pk {
+                        return Err("マルチシグの公開鍵が一致しません".to_string());
+                    }
+                    verify_signature(required_pk, &inp.signatures[idx], self.txid.as_bytes())?;
+                }
             }
-
-            verify_signature(pubkey_hex, sig_hex, self.txid.as_bytes())?;
             input_sum += utxo.value;
         }
 

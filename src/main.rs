@@ -4,6 +4,7 @@ mod crypto;
 mod merkle;
 mod p2p;
 mod tx;
+mod lightning;
 
 use crate::block::Block;
 use crate::chain::{
@@ -43,6 +44,7 @@ fn main() {
         println!("  cargo run -- spv <txid>");
         println!("  cargo run -- serve");
         println!("  cargo run -- sync <TargetURL (example: http://127.0.0.1:8001)>");
+        println!("  cargo run -- ln <open|pay|status|close>");
         return;
     }
 
@@ -167,6 +169,38 @@ fn main() {
                 Err(e) => eprintln!("[Port {}] deny sync: {}", port, e),
             }
         }
+        "ln" => match args.get(2).map(|s| s.as_str()) {
+            Some("open") => {
+                let from = args.get(3).expect("select opener name");
+                let to = args.get(4).expect("select peer name");
+                let amount: u64 = args.get(5).expect("select amount").parse().unwrap();
+                let fee: u64 = args.get(6).map(|s| s.parse().unwrap()).unwrap_or(1);
+                if let Err(e) = lightning::open_channel(port, from, to, amount, fee) {
+                    eprintln!("LN open error: {}", e);
+                }
+            }
+            Some("pay") => {
+                let from = args.get(3).expect("select sender name");
+                let to = args.get(4).expect("select receiver name");
+                let amount: u64 = args.get(5).expect("select amount").parse().unwrap();
+                if let Err(e) = lightning::pay_offchain(port, from, to, amount) {
+                    eprintln!("LN pay error: {}", e);
+                }
+            }
+            Some("status") => match lightning::ChannelState::load(port) {
+                Ok(s) => println!(
+                    "LN channel (v{}) | capacity: {} | {}: {} | {}: {}",
+                    s.version, s.capacity, s.party_a_name, s.balance_a, s.party_b_name, s.balance_b
+                ),
+                Err(e) => eprintln!("{}", e),
+            },
+            Some("close") => {
+                if let Err(e) = lightning::close_channel(port) {
+                    eprintln!("LN close error: {}", e);
+                }
+            }
+            _ => println!("usage: ln <open|pay|status|close>"),
+        },
         _ => eprintln!("unknown command. run without arguments to display help"),
     }
 }
