@@ -6,3 +6,5 @@ chain_*.json
 mempool*.json
 channel_*.json
 .idea/
+
+/data/
