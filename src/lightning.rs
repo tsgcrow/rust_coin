@@ -1,12 +1,7 @@
 use crate::chain::{load_mempool, load_wallets, save_mempool, ChainState};
+use crate::storage;
 use crate::tx::{Transaction, TxInput, TxOutput};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
-
-fn channel_file(port: u16) -> String {
-    format!("channel_{}.json", port)
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelState {
@@ -25,17 +20,14 @@ pub struct ChannelState {
 
 impl ChannelState {
     pub fn load(port: u16) -> Result<Self, String> {
-        let path = channel_file(port);
-        if !Path::new(&path).exists() {
-            return Err("開いているチャネルがありません。先に ln open を実行してください。".to_string());
-        }
-        let data = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        serde_json::from_str(&data).map_err(|e| e.to_string())
+        let path = storage::ln_channel_path(port);
+        storage::read_json::<Self>(&path)?
+            .ok_or_else(|| "開いているチャネルがありません。先に ln open を実行してください。".to_string())
     }
 
     pub fn save(&self, port: u16) {
-        let json = serde_json::to_string_pretty(self).unwrap();
-        fs::write(channel_file(port), json).expect("channelファイル保存エラー");
+        storage::write_json(&storage::ln_channel_path(port), self)
+            .expect("channelファイル保存エラー");
     }
 }
 
@@ -64,12 +56,16 @@ pub fn open_channel(
     let mut gathered = 0;
     let mut inputs = Vec::new();
     for ((txid, vout), out) in &utxos {
-        if out.multisig_pubkeys.is_empty() && out.address == wallet_a.address {
+        if out.multisig_pubkeys.is_empty()
+            && out.htlc_hash.is_none()
+            && out.address == wallet_a.address
+        {
             inputs.push(TxInput {
                 prev_txid: txid.clone(),
                 vout: *vout,
                 signatures: vec![],
                 pubkeys: vec![],
+                preimage: None,
             });
             gathered += out.value;
             if gathered >= needed {
@@ -89,6 +85,9 @@ pub fn open_channel(
             wallet_a.public_key_hex.clone(),
             wallet_b.public_key_hex.clone(),
         ],
+        htlc_hash: None,
+        htlc_timeout: None,
+        refund_address: None,
     }];
     if gathered > needed {
         outputs.push(TxOutput {
@@ -96,6 +95,9 @@ pub fn open_channel(
             address: wallet_a.address.clone(),
             message: None,
             multisig_pubkeys: vec![],
+            htlc_hash: None,
+            htlc_timeout: None,
+            refund_address: None,
         });
     }
 
@@ -113,12 +115,16 @@ pub fn open_channel(
             vout: 0,
             signatures: vec![],
             pubkeys: vec![],
+            preimage: None,
         }],
         vec![TxOutput {
             value: amount,
             address: wallet_a.address.clone(),
             message: Some("LN Commitment v0".to_string()),
             multisig_pubkeys: vec![],
+            htlc_hash: None,
+            htlc_timeout: None,
+            refund_address: None,
         }],
     );
     initial_tx.sign_multisig(&[wallet_a, wallet_b])?;
@@ -177,6 +183,9 @@ pub fn pay_offchain(port: u16, from_name: &str, to_name: &str, amount: u64) -> R
             address: state.party_a_address.clone(),
             message: Some(format!("LN Commitment v{}", state.version)),
             multisig_pubkeys: vec![],
+            htlc_hash: None,
+            htlc_timeout: None,
+            refund_address: None,
         });
     }
     if state.balance_b > 0 {
@@ -185,6 +194,9 @@ pub fn pay_offchain(port: u16, from_name: &str, to_name: &str, amount: u64) -> R
             address: state.party_b_address.clone(),
             message: Some(format!("LN Commitment v{}", state.version)),
             multisig_pubkeys: vec![],
+            htlc_hash: None,
+            htlc_timeout: None,
+            refund_address: None,
         });
     }
 
@@ -194,6 +206,7 @@ pub fn pay_offchain(port: u16, from_name: &str, to_name: &str, amount: u64) -> R
             vout: state.funding_vout,
             signatures: vec![],
             pubkeys: vec![],
+            preimage: None,
         }],
         outputs,
     );

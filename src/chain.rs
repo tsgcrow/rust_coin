@@ -1,21 +1,10 @@
 use crate::block::Block;
 use crate::crypto::WalletData;
 use crate::merkle::{build_merkle_proof, compute_merkle_root, verify_merkle_proof};
+use crate::storage;
 use crate::tx::{Transaction, TxInput, TxOutput};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
-
-const WALLETS_FILE: &str = "wallets.json";
-
-fn chain_file(port: u16) -> String {
-    format!("chain_{}.json", port)
-}
-
-fn mempool_file(port: u16) -> String {
-    format!("mempool_{}.json", port)
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ChainState {
@@ -26,38 +15,36 @@ pub struct ChainState {
 
 impl ChainState {
     pub fn load_or_init(port: u16) -> Self {
-        let path = chain_file(port);
-        if Path::new(&path).exists() {
-            let data = fs::read_to_string(&path).expect("chainファイル 読込エラー");
-            serde_json::from_str(&data).expect("chainファイル パースエラー")
-        } else {
-            // 全ノードで同じ起点ハッシュになるよう、タイムスタンプを 0 に固定して生成
-            let mut genesis_tx = Transaction::new_coinbase(
-                "Genesis",
-                0,
-                Some("2026-12-06 Whitepaper-based Genesis Block".to_string()),
-            );
-            genesis_tx.timestamp = 0;
-            genesis_tx.txid = genesis_tx.calculate_txid();
-
-            let mut genesis = Block::new(0, "0".repeat(64), vec![genesis_tx], 3);
-            genesis.header.timestamp = 0;
-            genesis.hash = genesis.header.calculate_hash();
-            genesis.mine();
-
-            let state = Self {
-                difficulty: 3,
-                block_reward: 50,
-                blocks: vec![genesis],
-            };
-            state.save(port);
-            state
+        let path = storage::chain_path(port);
+        if let Some(state) = storage::read_json::<ChainState>(&path).expect("chainファイル 読込エラー") {
+            return state;
         }
+
+        // 全ノードで同じ起点ハッシュになるよう、タイムスタンプを 0 に固定して生成
+        let mut genesis_tx = Transaction::new_coinbase(
+            "Genesis",
+            0,
+            Some("2026-12-06 Whitepaper-based Genesis Block".to_string()),
+        );
+        genesis_tx.timestamp = 0;
+        genesis_tx.txid = genesis_tx.calculate_txid();
+
+        let mut genesis = Block::new(0, "0".repeat(64), vec![genesis_tx], 3);
+        genesis.header.timestamp = 0;
+        genesis.hash = genesis.header.calculate_hash();
+        genesis.mine();
+
+        let state = Self {
+            difficulty: 3,
+            block_reward: 50,
+            blocks: vec![genesis],
+        };
+        state.save(port);
+        state
     }
 
     pub fn save(&self, port: u16) {
-        let json = serde_json::to_string_pretty(self).unwrap();
-        fs::write(chain_file(port), json).expect("chainファイル 保存エラー");
+        storage::write_json(&storage::chain_path(port), self).expect("chainファイル 保存エラー");
     }
 
     /// チェーン全体から現在の未使用出力（UTXO）集合を構築
@@ -78,7 +65,7 @@ impl ChainState {
         utxos
     }
 
-    /// 独立検証①：フルノード検証（PoW・連鎖・マークルルート・全署名・二重支払い）
+    /// 独立検証①：フルノード検証（PoW・連鎖・マークルルート・全署名・HTLC・二重支払い）
     pub fn verify_full(&self) -> Result<(), String> {
         if self.blocks.is_empty() {
             return Err("ブロックが存在しません".to_string());
@@ -112,7 +99,7 @@ impl ChainState {
                 if tx.is_coinbase {
                     return Err(format!("Block #{}: 2件目以降にCoinbase取引があります", i));
                 }
-                total_fees += tx.verify_and_fee(&utxos)?;
+                total_fees += tx.verify_and_fee(&utxos, i as u64)?;
                 for inp in &tx.inputs {
                     utxos.remove(&(inp.prev_txid.clone(), inp.vout));
                 }
@@ -171,30 +158,23 @@ impl ChainState {
 }
 
 pub fn load_wallets() -> HashMap<String, WalletData> {
-    if Path::new(WALLETS_FILE).exists() {
-        let data = fs::read_to_string(WALLETS_FILE).unwrap();
-        serde_json::from_str(&data).unwrap()
-    } else {
-        HashMap::new()
-    }
+    storage::read_json(&storage::wallets_path())
+        .expect("wallets.json 読込エラー")
+        .unwrap_or_default()
 }
 
 pub fn save_wallets(wallets: &HashMap<String, WalletData>) {
-    fs::write(WALLETS_FILE, serde_json::to_string_pretty(wallets).unwrap()).unwrap();
+    storage::write_json(&storage::wallets_path(), wallets).expect("wallets.json 保存エラー");
 }
 
 pub fn load_mempool(port: u16) -> Vec<Transaction> {
-    let path = mempool_file(port);
-    if Path::new(&path).exists() {
-        let data = fs::read_to_string(&path).unwrap();
-        serde_json::from_str(&data).unwrap()
-    } else {
-        Vec::new()
-    }
+    storage::read_json(&storage::mempool_path(port))
+        .expect("mempool 読込エラー")
+        .unwrap_or_default()
 }
 
 pub fn save_mempool(port: u16, mempool: &[Transaction]) {
-    fs::write(mempool_file(port), serde_json::to_string_pretty(mempool).unwrap()).unwrap();
+    storage::write_json(&storage::mempool_path(port), &mempool.to_vec()).expect("mempool 保存エラー");
 }
 
 pub fn create_signed_tx(
@@ -218,12 +198,17 @@ pub fn create_signed_tx(
     let mut inputs = Vec::new();
 
     for ((txid, vout), out) in &utxos {
-        if out.multisig_pubkeys.is_empty() && out.address == from_wallet.address {
+        // マルチシグ・HTLCでロック中のUTXOは通常送金では使わない
+        if out.multisig_pubkeys.is_empty()
+            && out.htlc_hash.is_none()
+            && out.address == from_wallet.address
+        {
             inputs.push(TxInput {
                 prev_txid: txid.clone(),
                 vout: *vout,
                 signatures: vec![],
                 pubkeys: vec![],
+                preimage: None,
             });
             gathered += out.value;
             if gathered >= needed {
@@ -241,6 +226,9 @@ pub fn create_signed_tx(
         address: to_address.to_string(),
         message,
         multisig_pubkeys: vec![],
+        htlc_hash: None,
+        htlc_timeout: None,
+        refund_address: None,
     }];
     if gathered > needed {
         outputs.push(TxOutput {
@@ -248,6 +236,9 @@ pub fn create_signed_tx(
             address: from_wallet.address.clone(),
             message: None,
             multisig_pubkeys: vec![],
+            htlc_hash: None,
+            htlc_timeout: None,
+            refund_address: None,
         });
     }
 

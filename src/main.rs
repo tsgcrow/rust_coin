@@ -5,6 +5,7 @@ mod merkle;
 mod p2p;
 mod tx;
 mod lightning;
+mod storage;
 
 use crate::block::Block;
 use crate::chain::{
@@ -104,7 +105,7 @@ fn main() {
             let mut valid_txs = Vec::new();
             let mut total_fees = 0;
             for tx in &mempool {
-                match tx.verify_and_fee(&utxos) {
+                match tx.verify_and_fee(&utxos, chain.blocks.len() as u64) {
                     Ok(fee) => {
                         total_fees += fee;
                         valid_txs.push(tx.clone());
